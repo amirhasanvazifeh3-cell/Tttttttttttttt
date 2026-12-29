@@ -3,10 +3,10 @@ import { DurableObject } from "cloudflare:workers";
 const BOT_TOKEN = "9278912966:AAGIkSmDxUkPi4vI1InJQYo7qemVvJVG2l0";
 const ADMIN_ID = 8869896212;
 const PANEL = "https://pasarguard.panelstan.ir:8000";
-const PANEL_USER = "irani";
-const PANEL_PASS = "ffffdddRRY55@!";
+const PANEL_USER = "Amer";
+const PANEL_PASS = "Amir@hasan90@A";
 const MAX = 20000;
-const BATCH = 22; // سقف درخواست‌های هر مرحله در پلن رایگان کلادفلر ۵۰ است
+const BATCH = 45; // سقف درخواست‌های هر مرحله در پلن رایگان کلادفلر ۵۰ است
 
 async function tg(method, body) {
   const isForm = body instanceof FormData;
@@ -114,9 +114,9 @@ export class Job extends DurableObject {
     const db = this.ctx.storage;
     const s = await db.get("s");
     if (!s?.running) return;
-    let wait = 1000, lastError = "";
+    let wait = 0, lastError = "";
     try {
-      const token = await login();
+      const token = (this.token ||= await login());
       const groups = await allGroups(token, s.limited);
       let denied = false;
       const nums = s.retry.splice(0, BATCH);
@@ -132,6 +132,7 @@ export class Job extends DurableObject {
             data_limit_reset_strategy: "no_reset", group_ids: groups, proxy_settings: {},
           });
           if (r.status === 409) r = await api(token, `/api/user/${username}`);
+          if (r.status === 401) this.token = null;
           if (r.status === 403) denied = true;
           if (!r.ok) throw new Error(`${r.status} ${(await r.text()).slice(0, 200)}`);
           const u = await r.json();
@@ -154,6 +155,7 @@ export class Job extends DurableObject {
       }
       if (links.length) await db.put(`l:${String(s.made).padStart(6, "0")}`, links.join("\n"));
     } catch (e) {
+      this.token = null;
       s.errors++;
       lastError = e.message;
     }
