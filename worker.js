@@ -8,7 +8,7 @@ const CONFIG = {
   PANEL_USER: "irani",
   PANEL_PASS: "ffffdddRRY55@!",
   MAX_USERS: 20000,
-  BATCH_SIZE: 30,
+  BATCH_SIZE: 25,
   EDIT_INTERVAL_MS: 2000,
 };
 // ======================================================
@@ -82,10 +82,27 @@ async function panelLogin() {
   return data.access_token;
 }
 
+function extractGroupsFromResponse(data) {
+  const list = Array.isArray(data)
+    ? data
+    : data?.groups || data?.items || data?.data || data?.results || [];
+
+  if (!Array.isArray(list)) return [];
+
+  return list
+    .map((g) => ({
+      id: Number(g.id ?? g.group_id),
+      name: String(g.name || g.title || `Group ${g.id}`),
+    }))
+    .filter((g) => !Number.isNaN(g.id) && g.id > 0);
+}
+
 async function fetchPanelGroups(token) {
   const endpoints = [
-    "/api/groups?limit=100&offset=0",
     "/api/groups",
+    "/api/groups?offset=0&limit=100",
+    "/api/groups?page=1&size=100",
+    "/api/groups/",
     "/api/group",
   ];
 
@@ -96,20 +113,10 @@ async function fetchPanelGroups(token) {
       });
       if (!res.ok) continue;
 
-      const data = await res.json();
-      const list = Array.isArray(data)
-        ? data
-        : data.groups || data.items || data.data || data.results || [];
-
-      if (Array.isArray(list) && list.length > 0) {
-        const parsed = list
-          .map((g) => ({
-            id: Number(g.id ?? g.group_id),
-            name: String(g.name || g.title || `Group ${g.id}`),
-          }))
-          .filter((g) => !Number.isNaN(g.id) && g.id > 0);
-
-        if (parsed.length > 0) return parsed;
+      const data = await res.json().catch(() => null);
+      const parsed = extractGroupsFromResponse(data);
+      if (parsed.length > 0) {
+        return parsed;
       }
     } catch {}
   }
@@ -117,22 +124,52 @@ async function fetchPanelGroups(token) {
   return [];
 }
 
-function buildUserPayload(username, schemaIndex, groupIds) {
+async function fetchPanelInbounds(token) {
+  try {
+    const res = await fetch(`${CONFIG.PANEL_URL}/api/inbounds`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    if (!data || typeof data !== "object") return null;
+
+    // تبدیل خروجی /api/inbounds به فرمت { vless: ["tag1", ...], vmess: [...], ... }
+    const inboundsMap = {};
+    for (const [proto, list] of Object.entries(data)) {
+      if (Array.isArray(list) && list.length > 0) {
+        const tags = list.map((item) => (typeof item === "string" ? item : item?.tag)).filter(Boolean);
+        if (tags.length > 0) inboundsMap[proto] = tags;
+      }
+    }
+    return Object.keys(inboundsMap).length > 0 ? inboundsMap : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildUserPayload(username, schemaIndex, groupIds, inboundsMap) {
   const groups = Array.isArray(groupIds) ? groupIds : [];
+  const allProxies = {
+    vless: {},
+    vmess: {},
+    trojan: {},
+    shadowsocks: {},
+  };
 
   if (schemaIndex === 0) {
-    // ساختار استاندارد پاسارگاد با group_ids و proxy_settings
+    // استاندارد پاسارگاد: همه گروه‌ها + همه پروتکل‌ها (همه کانفیگ‌ها)
     return {
       username,
       status: "active",
       data_limit: 0,
       expire: null,
+      data_limit_reset_strategy: "no_reset",
       group_ids: groups,
-      proxy_settings: { vless: {} },
+      proxy_settings: allProxies,
     };
   }
   if (schemaIndex === 1) {
-    // ساختار پاسارگاد بدون proxy_settings (ارث‌بری خودکار از گروه)
+    // پاسارگاد با group_ids و فقط تنظیمات پیش‌فرض پروکسی پنل
     return {
       username,
       status: "active",
@@ -142,29 +179,73 @@ function buildUserPayload(username, schemaIndex, groupIds) {
     };
   }
   if (schemaIndex === 2) {
-    // ساختار با expire عددی 0 و group_ids
+    // پاسارگاد با group_ids و vless
+    return {
+      username,
+      status: "active",
+      data_limit: 0,
+      expire: null,
+      group_ids: groups,
+      proxy_settings: { vless: {} },
+    };
+  }
+  if (schemaIndex === 3) {
+    // پاسارگاد با expire=0 و همه پروتکل‌ها
     return {
       username,
       status: "active",
       data_limit: 0,
       expire: 0,
       group_ids: groups,
-      proxy_settings: { vless: {} },
+      proxy_settings: allProxies,
     };
   }
-  // ساختار جایگزین با proxies و group_ids
-  return {
+  if (schemaIndex === 4) {
+    // ساختار جایگزین با proxies و inbounds + group_ids
+    const p = {
+      username,
+      status: "active",
+      data_limit: 0,
+      expire: 0,
+      group_ids: groups,
+      proxies: allProxies,
+    };
+    if (inboundsMap) p.inbounds = inboundsMap;
+    return p;
+  }
+
+  // آخرین حالت جایگزین
+  const fallback = {
     username,
     status: "active",
     data_limit: 0,
-    expire: 0,
+    expire: null,
     group_ids: groups,
     proxies: { vless: {} },
   };
+  if (inboundsMap) fallback.inbounds = inboundsMap;
+  return fallback;
 }
 
-async function createPanelUser(token, username, schemaIndex, groupIds) {
-  const payload = buildUserPayload(username, schemaIndex, groupIds);
+async function attachGroupsViaPut(token, username, groupIds) {
+  if (!groupIds || groupIds.length === 0) return false;
+  try {
+    const res = await fetch(`${CONFIG.PANEL_URL}/api/user/${encodeURIComponent(username)}`, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ group_ids: groupIds }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function createPanelUser(token, username, schemaIndex, groupIds, inboundsMap, forcePutGroups = false) {
+  const payload = buildUserPayload(username, schemaIndex, groupIds, inboundsMap);
   const res = await fetch(`${CONFIG.PANEL_URL}/api/user`, {
     method: "POST",
     headers: {
@@ -176,21 +257,30 @@ async function createPanelUser(token, username, schemaIndex, groupIds) {
 
   if (res.status === 200 || res.status === 201) {
     const data = await res.json().catch(() => ({}));
+    const returnedGroups = Array.isArray(data.group_ids) ? data.group_ids : [];
+
+    // اگر کاربر ساخته شد ولی گروه‌ها رویش ست نشدند، با PUT ست کن
+    let groupsAttached = returnedGroups.length > 0;
+    if (forcePutGroups || (groupIds.length > 0 && !groupsAttached)) {
+      const putOk = await attachGroupsViaPut(token, username, groupIds);
+      if (putOk) groupsAttached = true;
+    }
+
     let sub = data.subscription_url || "";
     if (sub && !sub.startsWith("http")) {
       sub = `${CONFIG.PANEL_URL}${sub.startsWith("/") ? "" : "/"}${sub}`;
     }
-    const assignedGroups = Array.isArray(data.group_ids) ? data.group_ids : [];
     return {
       ok: true,
       status: res.status,
       line: sub ? `${username} | ${sub}` : username,
-      assignedGroups,
+      groupsAttached,
+      returnedGroupsCount: returnedGroups.length,
     };
   }
 
   const errText = await res.text().catch(() => "");
-  return { ok: false, status: res.status, error: `HTTP ${res.status}: ${errText.slice(0, 120)}` };
+  return { ok: false, status: res.status, error: `HTTP ${res.status}: ${errText.slice(0, 140)}` };
 }
 
 function mainMenuMarkup() {
@@ -293,7 +383,7 @@ export class BulkJobDO extends DurableObject {
 
       const msgRes = await tgApi("sendMessage", {
         chat_id: chatId,
-        text: `⏳ در حال اتصال به پنل و دریافت گروه‌ها برای ساخت **${total.toLocaleString("en-US")}** کاربر نامحدود...`,
+        text: `⏳ در حال اتصال به پنل و دریافت همه گروه‌ها و کانفیگ‌ها برای ساخت **${total.toLocaleString("en-US")}** کاربر نامحدود...`,
         parse_mode: "Markdown",
         reply_markup: stopMarkup(),
       });
@@ -302,9 +392,11 @@ export class BulkJobDO extends DurableObject {
 
       let token;
       let groups = [];
+      let inboundsMap = null;
       try {
         token = await panelLogin();
         groups = await fetchPanelGroups(token);
+        inboundsMap = await fetchPanelInbounds(token);
       } catch (err) {
         if (statusMsgId) {
           await tgApi("editMessageText", {
@@ -336,8 +428,10 @@ export class BulkJobDO extends DurableObject {
         prefix: `u${randomCode(3)}`,
         token,
         groupIds,
-        groupNames: groupNames || "گروهی در پنل یافت نشد",
+        groupNames: groupNames || "گروهی پیدا نشد",
+        inboundsMap,
         schemaIndex: 0,
+        forcePutGroups: false,
         schemaLocked: false,
         startedAt: Date.now(),
         lastEditAt: 0,
@@ -361,41 +455,50 @@ export class BulkJobDO extends DurableObject {
       return;
     }
 
-    // تست اولین کاربر برای پیدا کردن ساختار صحیح همراه با group_ids
+    // تست اولین کاربر برای پیدا کردن ساختار دقیق پنل همراه با همه گروه‌ها و کانفیگ‌ها
     if (!job.schemaLocked) {
       const idx = job.nextIdx + 1;
       const uname = `${job.prefix}_${idx}_${randomCode(4)}`;
-      let res = await createPanelUser(job.token, uname, 0, job.groupIds);
+      let finalRes = null;
 
-      if (res.status === 401) {
-        try {
-          job.token = await panelLogin();
-          res = await createPanelUser(job.token, uname, 0, job.groupIds);
-        } catch (e) {
-          res = { ok: false, status: 401, error: e.message };
-        }
-      }
+      for (const sIdx of [0, 1, 2, 3, 4, 5]) {
+        let res = await createPanelUser(job.token, uname, sIdx, job.groupIds, job.inboundsMap, false);
 
-      if (!res.ok && (res.status === 422 || res.status === 400)) {
-        for (const altSchema of [1, 2, 3]) {
-          const tryRes = await createPanelUser(job.token, uname, altSchema, job.groupIds);
-          if (tryRes.ok) {
-            job.schemaIndex = altSchema;
-            res = tryRes;
-            break;
+        if (res.status === 401) {
+          try {
+            job.token = await panelLogin();
+            res = await createPanelUser(job.token, uname, sIdx, job.groupIds, job.inboundsMap, false);
+          } catch (e) {
+            res = { ok: false, status: 401, error: e.message };
           }
+        }
+
+        if (res.ok) {
+          job.schemaIndex = sIdx;
+          // اگر POST گروه‌ها را برنگرداند ولی PUT آن‌ها را وصل کرد، برای بقیه هم PUT بزن
+          if (job.groupIds.length > 0 && res.returnedGroupsCount === 0 && res.groupsAttached) {
+            job.forcePutGroups = true;
+          }
+          finalRes = res;
+          break;
+        }
+
+        finalRes = res;
+        // اگر خطا مربوط به ساختار نبود (مثلاً 500 یا 502)، ادامه تست اسکیماها لازم نیست
+        if (res.status !== 400 && res.status !== 422) {
+          break;
         }
       }
 
       job.nextIdx = idx;
       job.schemaLocked = true;
 
-      if (res.ok) {
+      if (finalRes && finalRes.ok) {
         job.created += 1;
-        this.sql.exec("INSERT INTO users (line) VALUES (?)", res.line);
+        this.sql.exec("INSERT INTO users (line) VALUES (?)", finalRes.line);
       } else {
         job.failed += 1;
-        job.lastError = res.error || "Unknown error";
+        job.lastError = finalRes?.error || "Unknown error";
       }
 
       this.setVal("job", job);
@@ -409,8 +512,10 @@ export class BulkJobDO extends DurableObject {
       return;
     }
 
+    // اگر برای هر کاربر 2 درخواست (POST + PUT) می‌زنیم، اندازه دسته را نصف کن تا به سقف ساب‌ریکوعست نخوریم
+    const effectiveBatch = job.forcePutGroups ? Math.min(18, CONFIG.BATCH_SIZE) : CONFIG.BATCH_SIZE;
     const remaining = job.total - job.nextIdx;
-    const batchCount = Math.min(CONFIG.BATCH_SIZE, remaining);
+    const batchCount = Math.min(effectiveBatch, remaining);
     const startIdx = job.nextIdx + 1;
     job.nextIdx += batchCount;
 
@@ -421,10 +526,17 @@ export class BulkJobDO extends DurableObject {
 
     const results = await Promise.all(
       usernames.map((uname) =>
-        createPanelUser(job.token, uname, job.schemaIndex, job.groupIds).catch((e) => ({
+        createPanelUser(
+          job.token,
+          uname,
+          job.schemaIndex,
+          job.groupIds,
+          job.inboundsMap,
+          job.forcePutGroups
+        ).catch((e) => ({
           ok: false,
           status: 0,
-          error: String(e?.message || e).slice(0, 120),
+          error: String(e?.message || e).slice(0, 140),
         }))
       )
     );
@@ -470,14 +582,18 @@ export class BulkJobDO extends DurableObject {
     const elapsed = Math.max(1, Math.floor((Date.now() - job.startedAt) / 1000));
     const speed = (done / elapsed).toFixed(1);
 
-    const text =
+    let text =
       `⚡ **در حال ساخت کاربران نامحدود...**\n\n` +
       `\`${progressBar(done, job.total)}\` **${pct}%**\n\n` +
       `✅ ساخته شده: \`${job.created.toLocaleString("en-US")}\` از \`${job.total.toLocaleString("en-US")}\`\n` +
       `❌ ناموفق: \`${job.failed.toLocaleString("en-US")}\`\n` +
-      `👥 گروه‌ها (${job.groupIds.length}): \`${job.groupNames}\`\n` +
+      `🌍 گروه‌ها (${job.groupIds.length}): \`${job.groupNames}\`\n` +
       `🚀 سرعت: \`${speed}\` کاربر/ثانیه\n` +
       `⏱ زمان سپری‌شده: \`${elapsed}\` ثانیه`;
+
+    if (job.failed > 0 && job.lastError) {
+      text += `\n⚠️ آخرین خطا: \`${job.lastError}\``;
+    }
 
     try {
       await tgApi("editMessageText", {
@@ -501,7 +617,7 @@ export class BulkJobDO extends DurableObject {
       `${title}\n\n` +
       `✅ تعداد ساخته شده: \`${job.created.toLocaleString("en-US")}\`\n` +
       `❌ تعداد ناموفق: \`${job.failed.toLocaleString("en-US")}\`\n` +
-      `👥 گروه‌های متصل: \`${job.groupNames}\`\n` +
+      `🌍 گروه‌های متصل (${job.groupIds.length}): \`${job.groupNames}\`\n` +
       `⏱ زمان کل: \`${elapsed}\` ثانیه\n` +
       `♾ وضعیت: زمان و حجم نامحدود`;
 
@@ -566,7 +682,7 @@ export default {
         const groups = await fetchPanelGroups(token);
         groupsInfo = groups.length
           ? groups.map((g) => `${g.name} (ID: ${g.id})`).join(" | ")
-          : "⚠️ هیچ گروهی در پنل پیدا نشد (ابتدا در پنل حداقل یک گروه بسازید)";
+          : "⚠️ گروهی پیدا نشد";
       } catch (e) {
         panelStatus = `❌ خطای اتصال به پنل: ${e.message}`;
       }
@@ -579,7 +695,7 @@ export default {
   <title>وضعیت ربات پاسارگاد</title>
   <style>
     body { margin:0; font-family: Tahoma, sans-serif; background:#0b0f19; color:#e5e7eb; display:flex; align-items:center; justify-content:center; min-height:100vh; padding:16px; }
-    .card { background:#111827; border:1px solid #1f2937; border-radius:16px; padding:24px; max-width:480px; width:100%; box-shadow:0 0 30px rgba(56,189,248,0.12); }
+    .card { background:#111827; border:1px solid #1f2937; border-radius:16px; padding:24px; max-width:500px; width:100%; box-shadow:0 0 30px rgba(56,189,248,0.12); }
     h1 { font-size:20px; margin:0 0 16px; color:#38bdf8; }
     .row { background:#1f2937; padding:12px 14px; border-radius:10px; margin-bottom:10px; font-size:14px; line-height:1.7; word-break:break-word; }
     .ok { color:#34d399; }
@@ -588,10 +704,11 @@ export default {
 </head>
 <body>
   <div class="card">
-    <h1>⚡ ربات ساخت انبوه پاسارگاد</h1>
+    <h1>⚡ ربات ساخت انبوه پاسارگاد (v3)</h1>
     <div class="row">وب‌هوک تلگرام: <b class="${whRes.ok ? "ok" : "err"}">${whRes.ok ? "✅ با موفقیت ست شد" : "❌ خطا: " + (whRes.description || "")}</b></div>
     <div class="row">وضعیت پنل: <b>${panelStatus}</b></div>
-    <div class="row">گروه‌های شناسایی‌شده: <b>${groupsInfo}</b></div>
+    <div class="row">گروه‌ها و لوکیشن‌های شناسایی‌شده: <b>${groupsInfo}</b></div>
+    <div class="row">تنظیمات پروکسی: <b>همه پروتکل‌ها (VLESS / VMess / Trojan / Shadowsocks)</b></div>
     <div class="row">سقف ساخت: <b>${CONFIG.MAX_USERS.toLocaleString("en-US")} کاربر نامحدود</b></div>
   </div>
 </body>
@@ -624,7 +741,7 @@ export default {
           await tgApi("editMessageText", {
             chat_id: chatId,
             message_id: msgId,
-            text: `🤖 **ربات ساخت انبوه کاربر پاسارگاد**\n\nتمام کاربران با **زمان و حجم نامحدود** و متصل به **همه گروه‌های پنل** ساخته می‌شوند (سقف هر بار: ${CONFIG.MAX_USERS.toLocaleString("en-US")} کاربر).`,
+            text: `🤖 **ربات ساخت انبوه کاربر پاسارگاد**\n\nتمام کاربران با **زمان و حجم نامحدود** و متصل به **همه گروه‌ها (امریکا، ترکیه، آلمان) و همه کانفیگ‌ها** ساخته می‌شوند (سقف هر بار: ${CONFIG.MAX_USERS.toLocaleString("en-US")} کاربر).`,
             parse_mode: "Markdown",
             reply_markup: mainMenuMarkup(),
           });
@@ -667,7 +784,7 @@ export default {
           if (st.job?.running) {
             await tgApi("sendMessage", {
               chat_id: chatId,
-              text: `🟢 عملیات در حال اجراست:\n✅ ساخته شده: \`${st.job.created.toLocaleString("en-US")}\` از \`${st.job.total.toLocaleString("en-US")}\`\n👥 گروه‌ها: \`${st.job.groupNames}\`\n❌ ناموفق: \`${st.job.failed.toLocaleString("en-US")}\``,
+              text: `🟢 عملیات در حال اجراست:\n✅ ساخته شده: \`${st.job.created.toLocaleString("en-US")}\` از \`${st.job.total.toLocaleString("en-US")}\`\n🌍 گروه‌ها: \`${st.job.groupNames}\`\n❌ ناموفق: \`${st.job.failed.toLocaleString("en-US")}\``,
               parse_mode: "Markdown",
             });
           } else {
@@ -697,7 +814,7 @@ export default {
           });
           await tgApi("sendMessage", {
             chat_id: chatId,
-            text: `🤖 **ربات ساخت انبوه کاربر پاسارگاد**\n\nتمام کاربران با **زمان و حجم نامحدود** و متصل به **همه گروه‌های پنل** ساخته می‌شوند (سقف هر بار: ${CONFIG.MAX_USERS.toLocaleString("en-US")} کاربر).`,
+            text: `🤖 **ربات ساخت انبوه کاربر پاسارگاد**\n\nتمام کاربران با **زمان و حجم نامحدود** و متصل به **همه گروه‌ها (امریکا، ترکیه، آلمان) و همه کانفیگ‌ها** ساخته می‌شوند (سقف هر بار: ${CONFIG.MAX_USERS.toLocaleString("en-US")} کاربر).`,
             parse_mode: "Markdown",
             reply_markup: mainMenuMarkup(),
           });
