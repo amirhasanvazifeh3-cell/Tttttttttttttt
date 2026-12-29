@@ -82,73 +82,177 @@ async function panelLogin() {
   return data.access_token;
 }
 
-function extractGroupsFromResponse(data) {
-  const list = Array.isArray(data)
-    ? data
-    : data?.groups || data?.items || data?.data || data?.results || [];
+function parseGroupList(arr) {
+  if (!Array.isArray(arr) || arr.length === 0) return [];
+  const out = [];
+  const seen = new Set();
 
-  if (!Array.isArray(list)) return [];
-
-  return list
-    .map((g) => ({
-      id: Number(g.id ?? g.group_id),
-      name: String(g.name || g.title || `Group ${g.id}`),
-    }))
-    .filter((g) => !Number.isNaN(g.id) && g.id > 0);
+  for (const item of arr) {
+    if (typeof item === "number" && item > 0) {
+      if (!seen.has(item)) {
+        seen.add(item);
+        out.push({ id: item, name: `Group ${item}` });
+      }
+    } else if (item && typeof item === "object") {
+      const id = Number(item.id ?? item.group_id);
+      if (!Number.isNaN(id) && id > 0 && !seen.has(id)) {
+        seen.add(id);
+        out.push({
+          id,
+          name: String(item.name || item.title || `Group ${id}`),
+        });
+      }
+    }
+  }
+  return out;
 }
 
-async function fetchPanelGroups(token) {
-  const endpoints = [
-    "/api/groups",
-    "/api/groups?offset=0&limit=100",
-    "/api/groups?page=1&size=100",
-    "/api/groups/",
-    "/api/group",
-  ];
+function extractGroupsFromAnyJson(data) {
+  if (!data) return [];
+  if (Array.isArray(data)) return parseGroupList(data);
+  if (typeof data !== "object") return [];
 
-  for (const ep of endpoints) {
-    try {
-      const res = await fetch(`${CONFIG.PANEL_URL}${ep}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) continue;
+  // بررسی کلیدهای مستقیم مرسوم
+  const knownKeys = ["groups", "items", "data", "results", "group_ids"];
+  for (const k of knownKeys) {
+    if (Array.isArray(data[k])) {
+      const parsed = parseGroupList(data[k]);
+      if (parsed.length > 0) return parsed;
+    }
+  }
 
-      const data = await res.json().catch(() => null);
-      const parsed = extractGroupsFromResponse(data);
-      if (parsed.length > 0) {
-        return parsed;
-      }
-    } catch {}
+  // اگر خود آبجکت یک گروه تکی باشد
+  if (data.id && (data.name || data.inbound_tags || data.is_disabled !== undefined)) {
+    const single = parseGroupList([data]);
+    if (single.length > 0) return single;
+  }
+
+  // جستجو در هر آرایه‌ای داخل پاسخ
+  for (const val of Object.values(data)) {
+    if (Array.isArray(val)) {
+      const parsed = parseGroupList(val);
+      if (parsed.length > 0) return parsed;
+    }
   }
 
   return [];
 }
 
-async function fetchPanelInbounds(token) {
-  try {
-    const res = await fetch(`${CONFIG.PANEL_URL}/api/inbounds`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (!res.ok) return null;
-    const data = await res.json().catch(() => null);
-    if (!data || typeof data !== "object") return null;
+async function fetchPanelGroups(token, manualGroupIds = null) {
+  if (Array.isArray(manualGroupIds) && manualGroupIds.length > 0) {
+    return {
+      groups: manualGroupIds.map((id) => ({ id, name: `Group ${id}` })),
+      source: "manual",
+    };
+  }
 
-    // تبدیل خروجی /api/inbounds به فرمت { vless: ["tag1", ...], vmess: [...], ... }
-    const inboundsMap = {};
-    for (const [proto, list] of Object.entries(data)) {
-      if (Array.isArray(list) && list.length > 0) {
-        const tags = list.map((item) => (typeof item === "string" ? item : item?.tag)).filter(Boolean);
-        if (tags.length > 0) inboundsMap[proto] = tags;
+  const headers = { Authorization: `Bearer ${token}` };
+
+  // مرحله ۱: مسیرهای استاندارد پاسارگاد
+  const directEndpoints = [
+    "/api/groups",
+    "/api/groups?offset=0&limit=100",
+    "/api/group/all",
+    "/api/groups/all",
+    "/api/admin",
+  ];
+
+  for (const ep of directEndpoints) {
+    try {
+      const res = await fetch(`${CONFIG.PANEL_URL}${ep}`, { headers });
+      if (!res.ok) continue;
+      const data = await res.json().catch(() => null);
+      const parsed = extractGroupsFromAnyJson(data);
+      if (parsed.length > 0) {
+        return { groups: parsed, source: ep };
+      }
+    } catch {}
+  }
+
+  // مرحله ۲: کشف خودکار مسیر گروه‌ها از روی /openapi.json پنل
+  try {
+    const specRes = await fetch(`${CONFIG.PANEL_URL}/openapi.json`, { headers });
+    if (specRes.ok) {
+      const spec = await specRes.json().catch(() => null);
+      if (spec && spec.paths) {
+        const candidatePaths = Object.keys(spec.paths).filter(
+          (p) =>
+            p.toLowerCase().includes("group") &&
+            !p.includes("{") &&
+            spec.paths[p] &&
+            spec.paths[p].get
+        );
+        for (const p of candidatePaths) {
+          try {
+            const res = await fetch(`${CONFIG.PANEL_URL}${p}`, { headers });
+            if (!res.ok) continue;
+            const data = await res.json().catch(() => null);
+            const parsed = extractGroupsFromAnyJson(data);
+            if (parsed.length > 0) {
+              return { groups: parsed, source: `openapi:${p}` };
+            }
+          } catch {}
+        }
       }
     }
-    return Object.keys(inboundsMap).length > 0 ? inboundsMap : null;
-  } catch {
-    return null;
-  }
+  } catch {}
+
+  // مرحله ۳: تست مستقیم آیدی گروه‌ها از 1 تا 12 (GET /api/group/{id})
+  try {
+    const ids = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    const probeResults = await Promise.all(
+      ids.map(async (id) => {
+        try {
+          const r = await fetch(`${CONFIG.PANEL_URL}/api/group/${id}`, { headers });
+          if (!r.ok) return null;
+          const d = await r.json().catch(() => null);
+          if (d && (d.id || d.name)) {
+            return { id: Number(d.id || id), name: String(d.name || `Group ${id}`) };
+          }
+        } catch {}
+        return null;
+      })
+    );
+    const found = probeResults.filter(Boolean);
+    if (found.length > 0) {
+      return { groups: found, source: "probe:/api/group/{id}" };
+    }
+  } catch {}
+
+  // مرحله ۴: استخراج group_ids از کاربران موجود در پنل
+  try {
+    const uRes = await fetch(`${CONFIG.PANEL_URL}/api/users?offset=0&limit=10`, { headers });
+    if (uRes.ok) {
+      const uData = await uRes.json().catch(() => null);
+      const uList = Array.isArray(uData) ? uData : uData?.users || uData?.items || [];
+      const seen = new Set();
+      for (const u of uList) {
+        if (Array.isArray(u?.group_ids)) {
+          for (const gid of u.group_ids) {
+            if (typeof gid === "number" && gid > 0) seen.add(gid);
+          }
+        }
+      }
+      if (seen.size > 0) {
+        const list = [...seen].sort((a, b) => a - b).map((id) => ({ id, name: `Group ${id}` }));
+        return { groups: list, source: "from:/api/users" };
+      }
+    }
+  } catch {}
+
+  // مرحله ۵: پیش‌فرض بر اساس ۳ گروه موجود در پنل (امریکا، ترکیه، آلمان)
+  return {
+    groups: [
+      { id: 1, name: "Group 1" },
+      { id: 2, name: "Group 2" },
+      { id: 3, name: "Group 3" },
+    ],
+    source: "fallback-1,2,3",
+  };
 }
 
-function buildUserPayload(username, schemaIndex, groupIds, inboundsMap) {
-  const groups = Array.isArray(groupIds) ? groupIds : [];
+function buildUserPayload(username, schemaIndex, groupIds) {
+  const groups = Array.isArray(groupIds) && groupIds.length > 0 ? groupIds : [1, 2, 3];
   const allProxies = {
     vless: {},
     vmess: {},
@@ -157,7 +261,7 @@ function buildUserPayload(username, schemaIndex, groupIds, inboundsMap) {
   };
 
   if (schemaIndex === 0) {
-    // استاندارد پاسارگاد: همه گروه‌ها + همه پروتکل‌ها (همه کانفیگ‌ها)
+    // همه گروه‌ها + همه پروتکل‌ها (بدون محدودیت زمان و حجم)
     return {
       username,
       status: "active",
@@ -169,7 +273,7 @@ function buildUserPayload(username, schemaIndex, groupIds, inboundsMap) {
     };
   }
   if (schemaIndex === 1) {
-    // پاسارگاد با group_ids و فقط تنظیمات پیش‌فرض پروکسی پنل
+    // همه گروه‌ها + تنظیمات پیش‌فرض پروکسی پنل
     return {
       username,
       status: "active",
@@ -179,7 +283,7 @@ function buildUserPayload(username, schemaIndex, groupIds, inboundsMap) {
     };
   }
   if (schemaIndex === 2) {
-    // پاسارگاد با group_ids و vless
+    // همه گروه‌ها + VLESS
     return {
       username,
       status: "active",
@@ -189,63 +293,18 @@ function buildUserPayload(username, schemaIndex, groupIds, inboundsMap) {
       proxy_settings: { vless: {} },
     };
   }
-  if (schemaIndex === 3) {
-    // پاسارگاد با expire=0 و همه پروتکل‌ها
-    return {
-      username,
-      status: "active",
-      data_limit: 0,
-      expire: 0,
-      group_ids: groups,
-      proxy_settings: allProxies,
-    };
-  }
-  if (schemaIndex === 4) {
-    // ساختار جایگزین با proxies و inbounds + group_ids
-    const p = {
-      username,
-      status: "active",
-      data_limit: 0,
-      expire: 0,
-      group_ids: groups,
-      proxies: allProxies,
-    };
-    if (inboundsMap) p.inbounds = inboundsMap;
-    return p;
-  }
-
-  // آخرین حالت جایگزین
-  const fallback = {
+  return {
     username,
     status: "active",
     data_limit: 0,
-    expire: null,
+    expire: 0,
     group_ids: groups,
-    proxies: { vless: {} },
+    proxy_settings: allProxies,
   };
-  if (inboundsMap) fallback.inbounds = inboundsMap;
-  return fallback;
 }
 
-async function attachGroupsViaPut(token, username, groupIds) {
-  if (!groupIds || groupIds.length === 0) return false;
-  try {
-    const res = await fetch(`${CONFIG.PANEL_URL}/api/user/${encodeURIComponent(username)}`, {
-      method: "PUT",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ group_ids: groupIds }),
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
-async function createPanelUser(token, username, schemaIndex, groupIds, inboundsMap, forcePutGroups = false) {
-  const payload = buildUserPayload(username, schemaIndex, groupIds, inboundsMap);
+async function createPanelUser(token, username, schemaIndex, groupIds) {
+  const payload = buildUserPayload(username, schemaIndex, groupIds);
   const res = await fetch(`${CONFIG.PANEL_URL}/api/user`, {
     method: "POST",
     headers: {
@@ -257,15 +316,6 @@ async function createPanelUser(token, username, schemaIndex, groupIds, inboundsM
 
   if (res.status === 200 || res.status === 201) {
     const data = await res.json().catch(() => ({}));
-    const returnedGroups = Array.isArray(data.group_ids) ? data.group_ids : [];
-
-    // اگر کاربر ساخته شد ولی گروه‌ها رویش ست نشدند، با PUT ست کن
-    let groupsAttached = returnedGroups.length > 0;
-    if (forcePutGroups || (groupIds.length > 0 && !groupsAttached)) {
-      const putOk = await attachGroupsViaPut(token, username, groupIds);
-      if (putOk) groupsAttached = true;
-    }
-
     let sub = data.subscription_url || "";
     if (sub && !sub.startsWith("http")) {
       sub = `${CONFIG.PANEL_URL}${sub.startsWith("/") ? "" : "/"}${sub}`;
@@ -274,8 +324,6 @@ async function createPanelUser(token, username, schemaIndex, groupIds, inboundsM
       ok: true,
       status: res.status,
       line: sub ? `${username} | ${sub}` : username,
-      groupsAttached,
-      returnedGroupsCount: returnedGroups.length,
     };
   }
 
@@ -354,11 +402,17 @@ export class BulkJobDO extends DurableObject {
       return Response.json({
         job: this.getVal("job", null),
         step: this.getVal("step", null),
+        manualGroupIds: this.getVal("manualGroupIds", null),
       });
     }
 
     if (url.pathname === "/set-step") {
       this.setVal("step", data.step || null);
+      return Response.json({ ok: true });
+    }
+
+    if (url.pathname === "/set-groups") {
+      this.setVal("manualGroupIds", data.groupIds || null);
       return Response.json({ ok: true });
     }
 
@@ -383,7 +437,7 @@ export class BulkJobDO extends DurableObject {
 
       const msgRes = await tgApi("sendMessage", {
         chat_id: chatId,
-        text: `⏳ در حال اتصال به پنل و دریافت همه گروه‌ها و کانفیگ‌ها برای ساخت **${total.toLocaleString("en-US")}** کاربر نامحدود...`,
+        text: `⏳ در حال اتصال به پنل و دریافت همه گروه‌ها برای ساخت **${total.toLocaleString("en-US")}** کاربر نامحدود...`,
         parse_mode: "Markdown",
         reply_markup: stopMarkup(),
       });
@@ -391,12 +445,11 @@ export class BulkJobDO extends DurableObject {
       const statusMsgId = msgRes?.result?.message_id || null;
 
       let token;
-      let groups = [];
-      let inboundsMap = null;
+      let groupInfo;
       try {
         token = await panelLogin();
-        groups = await fetchPanelGroups(token);
-        inboundsMap = await fetchPanelInbounds(token);
+        const manualGroupIds = this.getVal("manualGroupIds", null);
+        groupInfo = await fetchPanelGroups(token, manualGroupIds);
       } catch (err) {
         if (statusMsgId) {
           await tgApi("editMessageText", {
@@ -410,8 +463,8 @@ export class BulkJobDO extends DurableObject {
         return Response.json({ ok: false, reason: err.message });
       }
 
-      const groupIds = groups.map((g) => g.id);
-      const groupNames = groups.map((g) => `${g.name} (#${g.id})`).join("، ");
+      const groupIds = groupInfo.groups.map((g) => g.id);
+      const groupNames = groupInfo.groups.map((g) => `${g.name} (#${g.id})`).join("، ");
 
       this.sql.exec("DELETE FROM users");
       this.setVal("step", null);
@@ -428,10 +481,9 @@ export class BulkJobDO extends DurableObject {
         prefix: `u${randomCode(3)}`,
         token,
         groupIds,
-        groupNames: groupNames || "گروهی پیدا نشد",
-        inboundsMap,
+        groupNames,
+        groupSource: groupInfo.source,
         schemaIndex: 0,
-        forcePutGroups: false,
         schemaLocked: false,
         startedAt: Date.now(),
         lastEditAt: 0,
@@ -455,19 +507,19 @@ export class BulkJobDO extends DurableObject {
       return;
     }
 
-    // تست اولین کاربر برای پیدا کردن ساختار دقیق پنل همراه با همه گروه‌ها و کانفیگ‌ها
+    // تست اولین کاربر برای قفل کردن اسکیمای صحیح
     if (!job.schemaLocked) {
       const idx = job.nextIdx + 1;
       const uname = `${job.prefix}_${idx}_${randomCode(4)}`;
       let finalRes = null;
 
-      for (const sIdx of [0, 1, 2, 3, 4, 5]) {
-        let res = await createPanelUser(job.token, uname, sIdx, job.groupIds, job.inboundsMap, false);
+      for (const sIdx of [0, 1, 2, 3]) {
+        let res = await createPanelUser(job.token, uname, sIdx, job.groupIds);
 
         if (res.status === 401) {
           try {
             job.token = await panelLogin();
-            res = await createPanelUser(job.token, uname, sIdx, job.groupIds, job.inboundsMap, false);
+            res = await createPanelUser(job.token, uname, sIdx, job.groupIds);
           } catch (e) {
             res = { ok: false, status: 401, error: e.message };
           }
@@ -475,18 +527,42 @@ export class BulkJobDO extends DurableObject {
 
         if (res.ok) {
           job.schemaIndex = sIdx;
-          // اگر POST گروه‌ها را برنگرداند ولی PUT آن‌ها را وصل کرد، برای بقیه هم PUT بزن
-          if (job.groupIds.length > 0 && res.returnedGroupsCount === 0 && res.groupsAttached) {
-            job.forcePutGroups = true;
-          }
           finalRes = res;
           break;
         }
 
         finalRes = res;
-        // اگر خطا مربوط به ساختار نبود (مثلاً 500 یا 502)، ادامه تست اسکیماها لازم نیست
         if (res.status !== 400 && res.status !== 422) {
           break;
+        }
+      }
+
+      // اگر با fallback [1,2,3] خطای group نامعتبر داد، آیدی‌های 1 تا 10 را تکی چک کن
+      if (finalRes && !finalRes.ok && job.groupSource === "fallback-1,2,3") {
+        const validIds = [];
+        for (let gid = 1; gid <= 10; gid++) {
+          const testName = `${job.prefix}_t${gid}_${randomCode(4)}`;
+          const r = await createPanelUser(job.token, testName, 1, [gid]);
+          if (r.ok) {
+            validIds.push(gid);
+            job.created += 1;
+            this.sql.exec("INSERT INTO users (line) VALUES (?)", r.line);
+          }
+        }
+        if (validIds.length > 0) {
+          job.groupIds = validIds;
+          job.groupNames = validIds.map((id) => `Group #${id}`).join("، ");
+          job.schemaIndex = 1;
+          job.schemaLocked = true;
+          job.nextIdx = Math.min(job.total, job.created);
+          this.setVal("job", job);
+          await this.updateProgressMessage(job);
+          if (job.nextIdx >= job.total || job.cancel) {
+            await this.finishJob(job);
+          } else {
+            await this.ctx.storage.setAlarm(Date.now() + 80);
+          }
+          return;
         }
       }
 
@@ -512,10 +588,8 @@ export class BulkJobDO extends DurableObject {
       return;
     }
 
-    // اگر برای هر کاربر 2 درخواست (POST + PUT) می‌زنیم، اندازه دسته را نصف کن تا به سقف ساب‌ریکوعست نخوریم
-    const effectiveBatch = job.forcePutGroups ? Math.min(18, CONFIG.BATCH_SIZE) : CONFIG.BATCH_SIZE;
     const remaining = job.total - job.nextIdx;
-    const batchCount = Math.min(effectiveBatch, remaining);
+    const batchCount = Math.min(CONFIG.BATCH_SIZE, remaining);
     const startIdx = job.nextIdx + 1;
     job.nextIdx += batchCount;
 
@@ -526,14 +600,7 @@ export class BulkJobDO extends DurableObject {
 
     const results = await Promise.all(
       usernames.map((uname) =>
-        createPanelUser(
-          job.token,
-          uname,
-          job.schemaIndex,
-          job.groupIds,
-          job.inboundsMap,
-          job.forcePutGroups
-        ).catch((e) => ({
+        createPanelUser(job.token, uname, job.schemaIndex, job.groupIds).catch((e) => ({
           ok: false,
           status: 0,
           error: String(e?.message || e).slice(0, 140),
@@ -677,12 +744,12 @@ export default {
 
       let panelStatus = "✅ اتصال به پنل پاسارگاد برقرار است";
       let groupsInfo = "—";
+      let groupSource = "—";
       try {
         const token = await panelLogin();
-        const groups = await fetchPanelGroups(token);
-        groupsInfo = groups.length
-          ? groups.map((g) => `${g.name} (ID: ${g.id})`).join(" | ")
-          : "⚠️ گروهی پیدا نشد";
+        const info = await fetchPanelGroups(token);
+        groupsInfo = info.groups.map((g) => `${g.name} (ID: ${g.id})`).join(" | ");
+        groupSource = info.source;
       } catch (e) {
         panelStatus = `❌ خطای اتصال به پنل: ${e.message}`;
       }
@@ -704,11 +771,11 @@ export default {
 </head>
 <body>
   <div class="card">
-    <h1>⚡ ربات ساخت انبوه پاسارگاد (v3)</h1>
+    <h1>⚡ ربات ساخت انبوه پاسارگاد (v4)</h1>
     <div class="row">وب‌هوک تلگرام: <b class="${whRes.ok ? "ok" : "err"}">${whRes.ok ? "✅ با موفقیت ست شد" : "❌ خطا: " + (whRes.description || "")}</b></div>
     <div class="row">وضعیت پنل: <b>${panelStatus}</b></div>
-    <div class="row">گروه‌ها و لوکیشن‌های شناسایی‌شده: <b>${groupsInfo}</b></div>
-    <div class="row">تنظیمات پروکسی: <b>همه پروتکل‌ها (VLESS / VMess / Trojan / Shadowsocks)</b></div>
+    <div class="row">گروه‌های شناسایی‌شده: <b>${groupsInfo}</b></div>
+    <div class="row">منبع شناسایی: <b>${groupSource}</b></div>
     <div class="row">سقف ساخت: <b>${CONFIG.MAX_USERS.toLocaleString("en-US")} کاربر نامحدود</b></div>
   </div>
 </body>
