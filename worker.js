@@ -47,12 +47,14 @@ async function api(token, path, body) {
   });
 }
 
-async function allGroups(token) {
-  const r = await api(token, "/api/groups");
-  if (!r.ok) throw new Error(`خواندن گروه‌ها ناموفق (${r.status})`);
-  const ids = (await r.json()).groups.filter((g) => !g.is_disabled).map((g) => g.id);
-  if (!ids.length) throw new Error("هیچ گروه فعالی در پنل نیست");
-  return ids;
+async function allGroups(token, limited) {
+  let r = await api(token, "/api/groups");
+  if (!r.ok) r = await api(token, "/api/groups/simple");
+  if (!r.ok) throw new Error(`خواندن گروه‌ها ناموفق (${r.status}) ${(await r.text()).slice(0, 200)}`);
+  let list = (await r.json()).groups.filter((g) => !g.is_disabled);
+  if (limited) list = list.filter((g) => /مر[یي]کا|ترک/.test(g.name));
+  if (!list.length) throw new Error("گروه آمریکا یا ترکیه در دسترس نیست");
+  return list.map((g) => g.id);
 }
 
 const progress = (s, title) =>
@@ -115,7 +117,8 @@ export class Job extends DurableObject {
     let wait = 1000, lastError = "";
     try {
       const token = await login();
-      const groups = await allGroups(token);
+      const groups = await allGroups(token, s.limited);
+      let denied = false;
       const nums = s.retry.splice(0, BATCH);
       while (nums.length < BATCH && s.next <= s.total) nums.push(s.next++);
       const links = [];
@@ -129,6 +132,7 @@ export class Job extends DurableObject {
             data_limit_reset_strategy: "no_reset", group_ids: groups, proxy_settings: {},
           });
           if (r.status === 409) r = await api(token, `/api/user/${username}`);
+          if (r.status === 403) denied = true;
           if (!r.ok) throw new Error(`${r.status} ${(await r.text()).slice(0, 200)}`);
           const u = await r.json();
           const url = u.subscription_url || "";
@@ -143,6 +147,11 @@ export class Job extends DurableObject {
 
       s.made += ok;
       s.errors = ok ? 0 : s.errors + 1;
+      if (denied && !s.limited) {
+        s.limited = true;
+        s.errors = 0;
+        await send("⚠️ پنل همه گروه‌ها را رد کرد؛ با آمریکا و ترکیه ادامه می‌دهم.");
+      }
       if (links.length) await db.put(`l:${String(s.made).padStart(6, "0")}`, links.join("\n"));
     } catch (e) {
       s.errors++;
