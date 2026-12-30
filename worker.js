@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 
 const BOT_TOKEN = "9278912966:AAGIkSmDxUkPi4vI1InJQYo7qemVvJVG2l0";
 const ADMIN_ID = 8869896212;
-const PANEL = "https://pasargaud.henlo.ir";
+const PANEL = "https://panel.luzmav.ir:8000";
 const PANEL_USER = "Tanl";
 const PANEL_PASS = "AA20212021aa@@";
 const MAX = 20000;
